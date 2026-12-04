@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import express, { Request, Response } from "express";
 import { createHash, randomUUID } from "crypto";
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "fs";
 import { join, dirname, isAbsolute, relative, resolve, sep } from "path";
 import { tmpdir } from "os";
@@ -30,6 +30,22 @@ interface FileContentMap {
 const analysisCache = new Map<string, any>();
 const MAX_CACHED_ANALYSES = 500;
 
+// Slither detector names are lowercase words joined by dashes (e.g. "reentrancy-eth").
+const DETECTOR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+function validateDetectors(detectors: unknown): string[] {
+  if (detectors === undefined || detectors === null) return [];
+  if (!Array.isArray(detectors) || detectors.length > 100) {
+    throw new Error("detectors must be an array of at most 100 detector names");
+  }
+  for (const d of detectors) {
+    if (typeof d !== "string" || !DETECTOR_RE.test(d)) {
+      throw new Error(`Invalid detector name: ${JSON.stringify(d)}`);
+    }
+  }
+  return detectors as string[];
+}
+
 /**
  * Checks that a client-supplied source path stays inside the sandbox's src folder:
  * no absolute paths and no ".." segments that climb out of it.
@@ -54,13 +70,11 @@ function createFileWithDirs(filePath: string, content: string): void {
 }
 
 function setFoundrySolcVersion(version: string | null, sandboxDir: string) {
-  if (!version) return
-  try {
-    const match = version.match(/\d+\.\d+\.\d+/);
-    version = match ? match[0] : version;
-  } catch (e) {
-    console.error(e)
-  }
+  if (typeof version !== "string") return
+  // Only a bare X.Y.Z is written into foundry.toml (prevents TOML injection)
+  const match = version.match(/\d{1,2}\.\d{1,3}\.\d{1,3}/);
+  if (!match) return
+  version = match[0];
   const path = join(sandboxDir, 'foundry.toml');
   const toml = readFileSync(path, 'utf8');
   const updated = toml.replace(
@@ -138,20 +152,20 @@ function runSlitherOnFileContents(fileContentMap: FileContentMap, args: string[]
     sandboxDir = createSandboxedEnvironment(fileContentMap, version);
     console.log(`Running Slither analysis on ${fileEntries.length} files in sandbox ${sandboxDir}...`);
 
-    args.push('--json results.json')
-    const slitherArgs = ["src", ...args];
-    const cmd = `slither ${slitherArgs.join(" ")}`
-    console.log(`Executing command: ${cmd} in directory: ${sandboxDir}`);
+    const slitherArgs = ["src", ...args, "--json", "results.json"];
+    console.log(`Executing: slither ${JSON.stringify(slitherArgs)} in directory: ${sandboxDir}`);
     
     let stdout = '';
     let stderr = '';
     let combinedOutput = '';
     
     try {
-      const result = execSync(cmd, { 
+      // execFileSync (no shell): arguments are never interpreted by /bin/sh
+      const result = execFileSync("slither", slitherArgs, { 
         encoding: "utf8",
         timeout: 30000,
-        cwd: sandboxDir
+        cwd: sandboxDir,
+        env: { PATH: process.env.PATH, HOME: process.env.HOME }
       });
       stdout = result;
       combinedOutput = result;
@@ -295,8 +309,17 @@ function createMcpServer(): Server {
     }
 
     if (name === "run_detectors_with_slither") {
-      const { sources, detectors } = args as { sources: FileContentMap; detectors?: string[] };
-      const detectorArgs = detectors ? ["--detect", detectors.join(",")] : [];
+      const { sources, detectors } = args as { sources: FileContentMap; detectors?: unknown };
+      let validDetectors: string[];
+      try {
+        validDetectors = validateDetectors(detectors);
+      } catch (e) {
+        return {
+          content: [{ type: "text" as const, text: (e as Error).message }],
+          isError: true,
+        };
+      }
+      const detectorArgs = validDetectors.length ? ["--detect", validDetectors.join(",")] : [];
       const result = runSlitherOnFileContents(sources, detectorArgs);
       
       if (!result.success) {
